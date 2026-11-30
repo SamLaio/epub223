@@ -4,7 +4,7 @@
 
 適合已有 EPUB、需要轉換格式或修正結構的使用者。TXT 建書請用 ezPub；CSS 專項檢查可接續使用 epubCssFixer。
 
-目前版本：**1.12**。版本異動見 [CHANGELOG](CHANGELOG.md)。
+目前版本：**1.13**。版本異動見 [CHANGELOG](CHANGELOG.md)。
 
 ## 安裝與快速開始
 
@@ -67,6 +67,8 @@ java -jar "C:\path\to\epubcheck.jar" ".\output.epub"
 EPUBCheck 與可執行它的 Java 環境只用於外部驗證，不是轉換必要依賴；Java 版本請依所用 EPUBCheck 版本準備。Send-to-Kindle 是否接受仍需實際傳送確認。
 
 ## 詳細說明
+
+來源宣傳清理涵蓋輕書架的已核實下載責任宣告及轉載尾句，僅在同頁有已知論壇網域時套用；論壇來源包含 `tsdm.me`。作者後記、譯者署名、正文引用與有效錨點保留。
 
 - [參數、簡轉正與 Kindle 模式](docs/usage.md)
 - [修復範圍、安全界線與參考來源](docs/repair.md)

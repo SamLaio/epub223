@@ -1572,7 +1572,7 @@ def remove_known_source_ad_paragraphs(root: etree._Element) -> None:
         return False
 
     ns = {"x": XHTML_NS}
-    forum_credit_page = bool(re.search(r"(?:lightnovel\.(?:cn|fun|app|life)|sosg\.net|tsdm\d*\.(?:com|net)|yidm\.com)", "".join(root.itertext()), re.IGNORECASE))
+    forum_credit_page = bool(re.search(r"(?:lightnovel\.(?:cn|fun|app|life)|sosg\.net|tsdm\d*\.(?:com|net|me)|yidm\.com)", "".join(root.itertext()), re.IGNORECASE))
     for elem in list(root.xpath(".//x:p | .//x:div | .//x:span", namespaces=ns)):
         text = "".join(elem.itertext()).strip()
         # 完整空廣告標記或已核實站台宣傳才清理；引用、錨點及未知變體保留。
@@ -1622,11 +1622,11 @@ def remove_known_source_ad_paragraphs(root: etree._Element) -> None:
         if '鳳鳴軒' in text and any(e.get('id') or e.get('href') for e in elem.iter()):
             continue  # 導覽／宣傳含錨點時保留，不能因文字指紋而造成斷鏈。
         if forum_credit_page and elem.tag == f"{{{XHTML_NS}}}p" and re.fullmatch(
-            r"(?:[^。！？\n]{0,40}(?:lightnovel\.(?:cn|fun|app|life)|sosg\.net|tsdm\d*\.(?:com|net))[^。！？\n]{0,100}"
+            r"(?:[^。！？\n]{0,40}(?:lightnovel\.(?:cn|fun|app|life)|sosg\.net|tsdm\d*\.(?:com|net|me))[^。！？\n]{0,100}"
             r"|僅供(?:個人學習交流使用|試看學習交流)，禁作商業用途(?:，下載後請在24小時內刪除)?"
-            r"|(?:僅供個人學習交流使用，禁作商業用途)?下載後請在24小時[內内][刪删]除，(?:LK(?:與TSDM)?|輕之國度|天使動漫與輕書架)不負擔任何責任"
+            r"|(?:僅供個人學習交流使用，禁作商業用途)?下載後請在24小時[內内][刪删]除，(?:LK(?:與TSDM)?|輕之國度|輕書架|天使動漫與輕書架)不負擔任何責任"
             r"(?:(?:請體諒圖源、錄入、校對的辛勤勞動不可修改文本檔，轉載請務必保留資訊)|(?:請尊重掃圖、錄入、修圖、校對的辛勤勞動，轉載請保留信息本文特[別别]嚴禁轉載至SF輕小說頻道和輕小說文庫))?"
-            r"|(?:請尊重翻譯、掃圖、錄入、校對的辛勤勞動|轉載請保留完整的資訊，否則往後一律禁止)"
+            r"|(?:請尊重翻譯、掃圖、錄入、校對的辛勤勞動(?:，(?:未經允許禁止轉載|轉載請保留(?:資訊|信息)))?|轉載請保留完整的資訊，否則往後一律禁止)"
             r"|[1-6]、(?:如果你喜歡該輕小說，請支援作者正版|該輕小說下載後，請24小時內刪除|該輕小說不得用於商業用途|該小說版權歸原作者及出版文庫，出版社所有|由翻譯組翻譯的輕小說,版權歸翻譯者及原作者所有|繼續閱讀表示同意以上宣告)[;；]?"
             r"|本小說由迷糊輕小說\(www\.yidm\.com\)提供閱讀和下載[;；]?"
             r"|SOSG對使用本站小說文本進行違法活動的後果不負任何法律責任"
@@ -1634,6 +1634,9 @@ def remove_known_source_ad_paragraphs(root: etree._Element) -> None:
             r"|(?:請尊重[^。！？\n]{1,60}，)?轉載(?:時)?請保留(?:以上)?(?:錄入)?信息"
             r"|請尊重翻譯、掃圖、錄入、校對的勞動成果|請不要刪除以上信息"
             r"|[—－]*轉載(?:時請留心注意事項|注意事項)[—－]*|輕小說論壇錄入)", re.sub(r'\s+', '', text), re.IGNORECASE
+        ) and not (elem.tail or '').strip() and not any(
+            e.get('id') or e.get('href') or etree.QName(e).localname in {'pre','code','samp','kbd','blockquote','q'}
+            for e in (*elem.iter(), *elem.iterancestors())
         ):
             elem.getparent().remove(elem)
             continue
