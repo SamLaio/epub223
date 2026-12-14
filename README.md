@@ -121,6 +121,8 @@ CLI 位於 `epub3itizer/cli.py`，主要轉換在 `epub3itizer/conversion.py`，
 
 ### 修復思路與規範參考
 
+- [W3C EPUB Accessibility Techniques 1.1](https://www.w3.org/TR/epub-a11y-tech-11/) 與 [Digital Publishing WAI-ARIA](https://www.w3.org/TR/dpub-aria-1.1/)：導覽／註腳語意與角色對應的規範參考。依規範獨立實作；不推定無障礙能力，也不複製第三方檢查器程式碼。
+
 下列項目是既有文件記錄的修復思路、錯誤分類或測試設計參考；列出參考不表示複製其程式碼、整合全部功能或以其授權重新授權本專案。具體範圍見 [修復手冊](docs/repair.md)。
 
 - [calibre](https://github.com/kovidgoyal/calibre)：參考 Editor 的 Check book / auto-fix 思路。
