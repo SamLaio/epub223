@@ -78,6 +78,7 @@ def restore_verified_chapter_headings(root_dir: Path, headings: dict[str, str], 
 
 def repair_epub_contents(root_dir: Path, opf_href: str) -> None:
     """Run the reusable EPUB repair pipeline in-place."""
+    repair_container_metadata(root_dir)
     conv.convert_bmp_images(root_dir)
     conv.normalize_raster_image_extensions(root_dir)
     conv.fix_case_mismatched_local_hrefs(root_dir)
@@ -101,6 +102,89 @@ def repair_epub_contents(root_dir: Path, opf_href: str) -> None:
     repair_missing_numbered_nav_entry(root_dir, opf_href)
     repair_body_fragment_links(root_dir)
     repair_media_overlays(root_dir, opf_href)
+    repair_accessibility_roles(root_dir, opf_href)
+
+
+def repair_accessibility_roles(root_dir: Path, opf_href: str) -> None:
+    """僅補可明確對應的導覽／註腳角色，不推定無障礙合規能力。"""
+    from urllib.parse import unquote, urlsplit
+    from lxml import etree
+
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    opf = root_dir / opf_href
+    package = etree.fromstring(opf.read_bytes(), parser)
+    if not package.get('version', '').startswith('3'):
+        return
+    roles = {('nav', 'toc'): 'doc-toc', ('nav', 'page-list'): 'doc-pagelist',
+             ('a', 'noteref'): 'doc-noteref', ('a', 'backlink'): 'doc-backlink',
+             ('aside', 'footnote'): 'doc-footnote'}
+    for item in package.findall(f'.//{{{conv.OPF_NS}}}manifest/{{{conv.OPF_NS}}}item'):
+        if item.get('media-type') != 'application/xhtml+xml':
+            continue
+        uri = urlsplit(item.get('href', ''))
+        path = (opf.parent / unquote(uri.path)).resolve()
+        if uri.scheme or uri.netloc or not uri.path or not path.is_relative_to(root_dir.resolve()) or not path.is_file():
+            continue
+        root = etree.fromstring(path.read_bytes(), parser)
+        changed = False
+        for node in root.iter():
+            if not isinstance(node.tag, str) or not node.tag.startswith(f'{{{conv.XHTML_NS}}}') or node.get('role', '').strip():
+                continue
+            tag = etree.QName(node).localname
+            if tag == 'a' and not node.get('href'):
+                continue
+            matches = {roles[(tag, value)] for value in node.get(f'{{{conv.EPUB_NS}}}type', '').split() if (tag, value) in roles}
+            if len(matches) == 1:
+                node.set('role', matches.pop())
+                changed = True
+        if changed:
+            path.write_bytes(etree.tostring(root, encoding='utf-8', xml_declaration=True))
+
+
+def repair_container_metadata(root_dir: Path) -> None:
+    """清理已知私有檔案索引及未含簽章值的殘片，不解密或更動資源。"""
+    from urllib.parse import unquote, urlsplit
+    from lxml import etree
+
+    ns = 'urn:oasis:names:tc:opendocument:xmlns:container'
+    ds = 'http://www.w3.org/2000/09/xmldsig#'
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    container = root_dir / 'META-INF/container.xml'
+    if container.is_file() and not (root_dir / 'META-INF/encryption.xml').exists():
+        root = etree.fromstring(container.read_bytes(), parser)
+        changed = False
+        if root.tag == f'{{{ns}}}container' and root.find(f'{{{ns}}}rootfiles/{{{ns}}}rootfile') is not None:
+            for index in root.findall(f'{{{ns}}}files'):
+                if set(index.attrib) != {'words', 'encrypt'} or not index.get('words', '').isdigit() or index.get('encrypt') not in {'true', 'false'} or not len(index) or (index.text or '').strip():
+                    continue
+                valid = True
+                for entry in index:
+                    if entry.tag != f'{{{ns}}}file' or set(entry.attrib) != {'uri', 'words', 'encrypt'} or len(entry) or (entry.text or '').strip() or (entry.tail or '').strip() or not entry.get('words', '').isdigit() or entry.get('encrypt') not in {'true', 'false'}:
+                        valid = False
+                        break
+                    uri = urlsplit(entry.get('uri', ''))
+                    target = (root_dir / unquote(uri.path)).resolve()
+                    if uri.scheme or uri.netloc or uri.query or uri.fragment or not uri.path or not target.is_relative_to(root_dir.resolve()) or not target.is_file():
+                        valid = False
+                        break
+                if valid:
+                    root.remove(index)
+                    changed = True
+        if changed:
+            container.write_bytes(etree.tostring(root, encoding='utf-8', xml_declaration=True))
+
+    signatures = root_dir / 'META-INF/signatures.xml'
+    if signatures.is_file():
+        root = etree.fromstring(signatures.read_bytes(), parser)
+        # 只有缺少實際 SignatureValue 的純簽章外殼才可清除；完整及未知內容保留。
+        if root.tag == f'{{{ns}}}signatures' and len(root) and not (root.text or '').strip() and all(
+            child.tag == f'{{{ds}}}Signature'
+            and child.find(f'{{{ds}}}SignedInfo') is not None
+            and child.find(f'.//{{{ds}}}SignatureValue') is None
+            and not (child.tail or '').strip()
+            for child in root
+        ):
+            signatures.unlink()
 
 
 def repair_media_overlays(root_dir: Path, opf_href: str) -> None:

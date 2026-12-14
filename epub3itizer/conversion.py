@@ -60,6 +60,8 @@ CALIBRE_BOOKMARKS = {"meta-inf/calibre_bookmarks.txt"}
 PRIVATE_RESIDUE_FILENAMES = {"provider.txt", "calibre_bookmarks.txt"}
 # 人工逐張確認的純網站宣傳圖；檔名、站名或一般漫畫圖片不作判斷依據。
 KNOWN_PROMOTIONAL_IMAGE_SHA256 = {
+    "a1b3ed0f6d4c8be6c3d9f4503ed399480a6366fd07643ce6755bb53c2f34d235",  # 整理者支付寶打賞QR圖
+    "d831bd081198bb702d77706c4d8fedddf8c7d163d83ed4f251f99e22e539fec1",  # 整理者微信打賞QR圖
     "2668f1cbea3d25969bed79d4b4ec08c606c878513632305b19d096320a4c057c",  # 鏡文學延伸閱讀純QR碼
     "ab274662baf612f8a6794791fbd847af98808a60f39622da182d07d50dbe9e18",  # 滿屋書香純導流圖片
     "65371dd5bedfb6295665c2b2d52d0dc1bfff038734ed8e446cd7bcf3d6242fdd",
@@ -70,6 +72,7 @@ KNOWN_PROMOTIONAL_IMAGE_SHA256 = {
 }
 # 去除空白後的完整純宣傳頁文字指紋；增添正文或署名便不再匹配。
 KNOWN_PROMOTIONAL_DOCUMENT_TEXT_SHA256 = {
+    "b850a8f1f2a1c52cffbc85bf75afb0305434ae30155a0f6810120d33c0e66986",  # 已核對完整整理者打賞頁
     "c571076734b4ae64b966d46799e93aabe6490cdd5db3fa730400d844cc114716",
 }
 # 正文／註解後完整宣傳區塊指紋；須同時驗證每張圖片，不能按起始句刪尾段。
@@ -1227,6 +1230,11 @@ def normalize_epubcheck_xhtml(root: etree._Element, book_href: str = "") -> None
                 attr_lower == local or (not elem.attrib[attr].strip() and attr_lower in HTML_TAG_NAME_ATTR_RESIDUES)
             ):
                 del elem.attrib[attr]
+            elif namespace == XHTML_NS and attr in IMMERSIVE_TRANSLATE_ATTRIBUTES:
+                target = "data-" + attr
+                if target in elem.attrib and elem.attrib[target] != elem.attrib[attr]:
+                    raise ValueError(f"翻譯外掛屬性衝突：{attr} 與 {target}")
+                elem.set(target, elem.attrib.pop(attr))
             elif namespace == XHTML_NS and attr == "shizuku666":
                 del elem.attrib[attr]
             elif attr_lower.startswith("data-amznremoved"):
@@ -2103,7 +2111,45 @@ def preserve_custom_cc_css(data: str) -> str:
     return tinycss2.serialize(parsed) if changed else data
 
 
+IMMERSIVE_TRANSLATE_ATTRIBUTES = {"imt-state", "imt-translation-dir", "imt-trans-position"}
+
+
+def preserve_immersive_translation_css(data: str) -> str:
+    """只改三種已知外掛屬性的選擇器名稱，保留值與宣告。"""
+    if not any(name in data for name in IMMERSIVE_TRANSLATE_ATTRIBUTES):
+        return data
+    import tinycss2
+    changed = False
+
+    def selectors(tokens):
+        nonlocal changed
+        for token in tokens:
+            if token.type == "[] block":
+                parts = [part for part in token.content if part.type not in {"whitespace", "comment"}]
+                if parts and parts[0].type == "ident" and parts[0].value in IMMERSIVE_TRANSLATE_ATTRIBUTES and not (
+                    len(parts) > 1 and parts[1].type == "literal" and parts[1].value == "|"
+                ):
+                    parts[0].value = "data-" + parts[0].value
+                    changed = True
+            elif token.type == "function" and token.lower_name in {"is", "not", "where", "has"}:
+                selectors(token.arguments)
+
+    def rules(nodes):
+        for node in nodes:
+            if node.type == "qualified-rule":
+                selectors(node.prelude)
+            elif node.type == "at-rule" and node.lower_at_keyword in {"media", "supports", "layer", "container"} and node.content is not None:
+                nested = tinycss2.parse_rule_list(node.content)
+                rules(nested)
+                node.content = tinycss2.parse_component_value_list(tinycss2.serialize(nested))
+
+    parsed = tinycss2.parse_stylesheet(data)
+    rules(parsed)
+    return tinycss2.serialize(parsed) if changed else data
+
+
 def sanitize_css(data: str) -> str:
+    data = preserve_immersive_translation_css(data)
     data = preserve_custom_cc_css(data)
     data = re.sub(
         r"body\s*:\s*not\(\[shizuku666\]\)\s*,\s*p\s*:\s*not\(\[shizuku666\]\)\s*\{\s*display\s*:\s*none\s*;?\s*\}",
@@ -2295,6 +2341,29 @@ def repair_missing_xhtml_references(root_dir: Path) -> None:
     }
     candidates = build_resource_candidates(root_dir)
     id_cache: Dict[str, set[str]] = {}
+    heading_cache = {}
+
+    def heading_target(actual, anchor):
+        from .chinese import to_traditional
+        label = ''.join((to_traditional(''.join(anchor.itertext())) or '').split())
+        if not label or not any(
+            isinstance(p.tag, str) and etree.QName(p).localname == 'nav'
+            and 'toc' in p.get(f'{{{EPUB_NS}}}type', '').split() for p in anchor.iterancestors()
+        ):
+            return None
+        split = re.fullmatch(r'(.+)_split_\d+(\.(?:xhtml|html|htm))', actual, re.I)
+        paths = [actual] if split is None else [name for name in actual_paths.values() if re.fullmatch(re.escape(split[1]) + r'_split_\d+' + re.escape(split[2]), name, re.I)]
+        matches = []
+        for name in paths:
+            if name not in heading_cache:
+                doc = parse_xml_recovering(read_text_file(root_dir / name))
+                headings = [] if doc is None else doc.xpath('//*[local-name()="h1" or local-name()="h2" or local-name()="h3" or local-name()="h4" or local-name()="h5" or local-name()="h6"]')
+                heading_cache[name] = [
+                    (''.join((to_traditional(''.join(h.itertext()).strip() or h.get('title', '')) or '').split()), h.get('id'))
+                    for h in headings if h.get('id') and XML_ID_RE.match(h.get('id'))
+                ]
+            matches.extend((name, identifier) for text, identifier in heading_cache[name] if text == label)
+        return matches[0] if len(matches) == 1 else None
 
     def target_for(value: str, doc_rel: str) -> Tuple[str, str, Optional[str]]:
         base, frag = split_href(value)
@@ -2446,7 +2515,10 @@ def repair_missing_xhtml_references(root_dir: Path) -> None:
                 elif actual is not None and frag:
                     anchor = frag[1:]
                     if anchor and anchor not in ids_for(actual):
-                        elem.set(anchor_href_attr, encode_local_href(posixpath.relpath(actual, start=posixpath.dirname(doc_rel) or ".")))
+                        match = heading_target(actual, elem)
+                        target, identifier = match if match else (actual, None)
+                        href = encode_local_href(posixpath.relpath(target, start=posixpath.dirname(doc_rel) or "."))
+                        elem.set(anchor_href_attr, href + ('#' + quote(identifier, safe='-._~:') if identifier else ''))
                         changed = True
         if changed:
             write_text_file(
@@ -3278,6 +3350,14 @@ def manifest_media_type_for_path(path: Path, href: str) -> str:
         return detected
     if not path.suffix and detected == "application/octet-stream":
         try:
+            root = etree.fromstring(path.read_bytes(), etree.XMLParser(resolve_entities=False, no_network=True))
+            if root.tag == f"{{{XHTML_NS}}}html":
+                return "application/xhtml+xml"
+            if root.tag == "{http://www.daisy.org/z3986/2005/ncx/}ncx":
+                return "application/x-dtbncx+xml"
+        except (OSError, etree.XMLSyntaxError):
+            pass
+        try:
             import tinycss2
             text = path.read_text(encoding="utf-8-sig")
             if "\x00" not in text and re.match(r'\s*@charset\s+["\']utf-8["\']\s*;', text, re.I):
@@ -3518,7 +3598,7 @@ def remove_known_image_only_promotions(root_dir: Path, opf_dir: str, manifest: e
         text = "".join("".join(body.itertext()).split())
         if text and hashlib.sha256(text.encode("utf-8")).hexdigest() not in KNOWN_PROMOTIONAL_DOCUMENT_TEXT_SHA256:
             continue
-        allowed = {"body", "div", "p", "span", "br", "img", "svg", "image"}
+        allowed = {"body", "div", "h2", "p", "span", "br", "img", "svg", "image"}
         if any(isinstance(e.tag, str) and etree.QName(e).localname not in allowed for e in body.iter()):
             continue
         images = body.xpath(".//*[local-name()='img' or local-name()='image']")

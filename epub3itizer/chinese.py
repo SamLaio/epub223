@@ -4,6 +4,7 @@ import sys
 import re
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 
@@ -100,9 +101,23 @@ def convert_chinese_document(data: str, mode: str | None) -> str:
 
 
 def _iter_text_files(root_dir: Path) -> Iterable[Path]:
+    selected = set()
     for path in root_dir.rglob("*"):
         if path.is_file() and path.suffix.lower() in TEXT_SUFFIXES:
+            selected.add(path.resolve())
             yield path
+    for opf in root_dir.rglob('*.opf'):
+        root = etree.fromstring(opf.read_bytes(), etree.XMLParser(resolve_entities=False, no_network=True))
+        for item in root.findall('.//{*}manifest/{*}item'):
+            if item.get('media-type') not in {'application/xhtml+xml', 'text/html', 'application/x-dtbncx+xml'}:
+                continue
+            uri = urlsplit(item.get('href', ''))
+            if uri.scheme or uri.netloc or not uri.path:
+                continue
+            path = (opf.parent / unquote(uri.path)).resolve()
+            if path.is_relative_to(root_dir.resolve()) and path.is_file() and path not in selected:
+                selected.add(path)
+                yield path
 
 
 def _convert_element_text(root: etree._Element, mode: str) -> None:

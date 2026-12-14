@@ -4,6 +4,45 @@ import posixpath
 from lxml import etree as E
 
 
+def append_verified_heading_toc(root_dir: Path, entries: list[tuple[str, str, str]], nav_href: str, opf_href: str) -> None:
+    """依已核對清單補既有章標；不猜章名、不新增或修改正文錨點。"""
+    root_dir = root_dir.resolve()
+    def document(relative):
+        path = (root_dir / relative).resolve()
+        if not path.is_relative_to(root_dir) or path == root_dir or not path.is_file():
+            raise ValueError('章標目錄路徑無效或超出工作目錄')
+        return E.parse(str(path), E.XMLParser(resolve_entities=False, no_network=True))
+    if not entries or len({href for href, _, _ in entries}) != len(entries):
+        raise ValueError('須提供逐檔且不重複的已核對章標清單')
+    opf = document(opf_href)
+    manifest = {e.get('id'): posixpath.normpath(posixpath.join(posixpath.dirname(opf_href), e.get('href', ''))) for e in opf.xpath('//*[local-name()="manifest"]/*[local-name()="item"]')}
+    spine = [manifest.get(e.get('idref')) for e in opf.xpath('//*[local-name()="spine"]/*[local-name()="itemref"]')]
+    positions = []
+    for href, anchor, label in entries:
+        doc = document(href)
+        if href not in spine:
+            raise ValueError('章標不在實際閱讀順序')
+        nodes = doc.xpath('//*[@id=$value]', value=anchor)
+        if len(nodes) != 1 or E.QName(nodes[0]).localname not in {'h1','h2','h3','h4','h5','h6'} or ''.join(nodes[0].itertext()).strip() != label:
+            raise ValueError('章標、既有ID或核對文字不唯一／不相符')
+        positions.append(spine.index(href))
+    if positions != sorted(positions):
+        raise ValueError('章標順序與spine不一致')
+    nav = document(nav_href)
+    lists = nav.xpath('//*[local-name()="nav" and @*[local-name()="type"]="toc"]/*[local-name()="ol"]')
+    if len(lists) != 1 or len(lists[0]) != 1 or len(lists[0].xpath('.//*[local-name()="a"]')) != 1 or lists[0].xpath('.//*[local-name()="ol"]'):
+        raise ValueError('只補原本單一入口且無分組的目錄')
+    xns = '{http://www.w3.org/1999/xhtml}'
+    from urllib.parse import quote
+    for href, anchor, label in entries:
+        target = posixpath.relpath(href, posixpath.dirname(nav_href) or '.') + '#' + anchor
+        if nav.xpath('//*[local-name()="a" and @href=$value]', value=target):
+            raise ValueError('章標已存在於目錄')
+        li = E.SubElement(lists[0], xns + 'li')
+        E.SubElement(li, xns + 'a', href=quote(target, safe='/#-._~:')).text = label
+    (root_dir / nav_href).write_bytes(E.tostring(nav, encoding='utf8', xml_declaration=True))
+
+
 def append_verified_paragraph_toc(root_dir: Path, entries: list[tuple[str, str]], nav_href: str, ncx_href: str | None = None) -> None:
     """保留原本單一入口，為已核對且唯一的純文字段落新增 nav／NCX。"""
     root_dir = root_dir.resolve()

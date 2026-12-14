@@ -4,7 +4,7 @@
 
 適合已有 EPUB、需要轉換格式或修正結構的使用者。TXT 建書請用 ezPub；CSS 專項檢查可接續使用 epubCssFixer。
 
-目前版本：**1.13**。版本異動見 [CHANGELOG](CHANGELOG.md)。
+目前版本：**1.14**。版本異動見 [CHANGELOG](CHANGELOG.md)。
 
 ## 安裝與快速開始
 
@@ -43,6 +43,10 @@ python -m epub3itizer --repair-only ".\input.epub" -o ".\repaired.epub"
 
 一般轉換不會自動簡轉正，也不會自動套用 Kindle 專用版面轉換。
 
+簡轉正除了依副檔名辨識文字，也會讀取 OPF manifest 的 media-type，涵蓋無副檔名或非標準檔名的 XHTML／NCX；包外路徑與非文字資源不會因此納入轉換。
+
+翻譯外掛的 `imt-state`、`imt-translation-dir`、`imt-trans-position` 屬性會轉存合法的 `data-` 屬性，並同步調整 CSS 選擇器，保留中英對照文字及樣式條件。未知屬性、CSS 字串與宣告值不猜改；若原屬性與既有 `data-` 屬性值衝突，停止處理並回報。
+
 ## 資料夾批次
 
 ```powershell
@@ -58,7 +62,17 @@ python -m epub3itizer --repair-only ".\books" --recursive --output-dir ".\books_
 
 修復保留包內嵌入字型的 `@font-face` 與內文／標題的字型連結；最終驗證仍須確認 CSS 指向實際存在的字型資源，詳見[修復範圍](docs/repair.md)。
 
+容器修復只清理可確認的私有檔案索引與缺少實際簽章值的外殼；保留完整簽章、未知結構及加密宣告，不解密資源，詳見[修復範圍](docs/repair.md)。
+
+EPUB3 也會補齊可安全對應的目錄／註腳 ARIA 角色；既有角色保留。無障礙能力 metadata 與摘要須逐書核實，不為清除提示而自動宣稱合規。
+
 原已列在閱讀順序、且被包內連結引用的正式目錄頁會保留在 spine，避免遺失有效的目錄地標或返回目錄連結。
+
+nav 的失效章內錨點會先核對同檔或同一 Calibre 分檔群組內的唯一同名章標；有可確定的既有ID才改指章標，不跨其他章節猜測，也不覆蓋有效原錨點。
+
+只有單一入口但缺章節清單的nav，可由人工核對後呼叫 `epub3itizer.verified_toc.append_verified_heading_toc`，提供逐檔的既有h1–h6章標、ID與完整文字；API驗證spine順序後補入，保留原入口及正文，不自動猜測章節。
+
+載入 OPF 時可補齊檔尾 spine 唯一缺失的結束標籤；僅接受補入後能嚴格解析且閱讀順序結構明確的情形，其他 XML 破損仍停止，避免一般容錯解析丟失書目或章節。
 
 ```powershell
 java -jar "C:\path\to\epubcheck.jar" ".\output.epub"
@@ -69,6 +83,8 @@ EPUBCheck 與可執行它的 Java 環境只用於外部驗證，不是轉換必�
 ## 詳細說明
 
 來源宣傳清理涵蓋輕書架的已核實下載責任宣告及轉載尾句，僅在同頁有已知論壇網域時套用；論壇來源包含 `tsdm.me`。作者後記、譯者署名、正文引用與有效錨點保留。
+
+已核對的整理者打賞頁須同時符合完整文字及QR圖片指紋才移除，額外正文或未知圖片會保留；清理會同步更新引用，保護封面及正文共用圖片。
 
 - [參數、簡轉正與 Kindle 模式](docs/usage.md)
 - [修復範圍、安全界線與參考來源](docs/repair.md)

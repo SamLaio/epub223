@@ -282,6 +282,22 @@ class EpubBookAdapter:
         self._opf_href = self._find_container_rootfile()
         self._opf_path = self.resolve_bookpath(self._opf_href)
         self._opf_dir = posixpath.dirname(self._opf_href) or "."
+        raw = self.readotherfile(self._opf_href)
+        try:
+            etree.fromstring(convert_named_entities(raw).encode('utf-8'), XML_PARSER)
+        except etree.XMLSyntaxError:
+            # 僅補最後一個 spine 的唯一結束標籤；其他破損仍交由嚴格解析拒絕。
+            import re
+            if len(re.findall(r'<spine\b', raw)) != 1 or re.search(r'</spine\s*>', raw):
+                raise
+            if len(re.findall(r'</package\s*>', raw)) != 1 or not re.search(r'</package\s*>\s*$', raw):
+                raise
+            repaired = re.sub(r'(</package\s*>\s*)$', r'</spine>\1', raw)
+            root = etree.fromstring(convert_named_entities(repaired).encode('utf-8'), XML_PARSER)
+            spine = root.find(f'{{{OPF_NS}}}spine')
+            if root.tag != f'{{{OPF_NS}}}package' or spine is None or root[-1] is not spine or (spine.text or '').strip() or any(child.tag != f'{{{OPF_NS}}}itemref' or len(child) or (child.text or '').strip() or (child.tail or '').strip() for child in spine):
+                raise ValueError('OPF spine 結構不明確，停止自動補結束標籤')
+            self._opf_path.write_text(repaired, encoding='utf-8')
         self._opf_version = self._detect_epub_version()
         self._manifest_items, self._spine_items, self._guide_items = self._parse_opf(self.readotherfile(self._opf_href))
         self._manifest_by_id = {item.id: item for item in self._manifest_items if item.id}

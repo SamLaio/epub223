@@ -43,6 +43,10 @@ CSS 整理保留引用包內字型的 `@font-face`、家族名稱、相對路徑
 
 ## 驗證與人工判斷
 
+EPUB3 可安全對應的 `epub:type` 會補入缺少的 ARIA 角色：`nav` 的 `toc`／`page-list`、含連結的 `a` 的 `noteref`／`backlink`、`aside` 的 `footnote`。既有角色、未知或互相衝突的語意保留。Calibre 的「缺少無障礙 metadata／摘要」需要逐書核對圖片替代文字及閱讀方式，工具不自動填滿欄位或宣稱 WCAG 合規；EPUBCheck 通過也不代表已完成無障礙稽核。
+
+`container.xml` 的私有 `files/file` 索引只有在欄位完全符合已知格式、全部目標都在包內存在且沒有 `META-INF/encryption.xml` 時才清除，保留 rootfiles 及其他內容。`META-INF/signatures.xml` 只有純 Signature 外殼含 SignedInfo、卻全部缺少 SignatureValue 時才移除；完整簽章及未知節點保留。這些修復不解密或修改正文、圖片與字型資源。
+
 輸出後檢查 ZIP、CSS、EPUBCheck，再回讀正文、目錄與插圖。工具不能補回來源本來缺少的章節或圖片，也不能判斷所有廣告與正文的語意邊界。遇到不安全的修復，保留原檔並記錄具體失敗原因。
 
 ## 修復參考來源
