@@ -1,4 +1,4 @@
-__version__ = "1.14"
+__version__ = "1.15"
 
 from .conversion import convert_epub2_to_epub3
 from .repair import repair_epub

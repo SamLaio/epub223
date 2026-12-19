@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import warnings
 from typing import Optional
 
 from .chinese import convert_chinese_in_package
@@ -95,7 +96,7 @@ def repair_epub_contents(root_dir: Path, opf_href: str) -> None:
     conv.add_missing_manifest_items(root_dir, opf_href)
     conv.cleanup_opf_manifest(root_dir, opf_href)
     conv.cleanup_nav_leaf_spans(root_dir, opf_href)
-    conv.sanitize_all_css_files(root_dir)
+    conv.sanitize_all_css_files(root_dir, opf_href)
     repair_obfuscated_font_media_types(root_dir, opf_href)
     repair_ncx_placeholder_titles(root_dir, opf_href)
     repair_horizontal_spine_direction(root_dir, opf_href)
@@ -103,6 +104,8 @@ def repair_epub_contents(root_dir: Path, opf_href: str) -> None:
     repair_body_fragment_links(root_dir)
     repair_media_overlays(root_dir, opf_href)
     repair_accessibility_roles(root_dir, opf_href)
+    from .reader_resources import repair_reader_resources
+    repair_reader_resources(root_dir, opf_href)
 
 
 def repair_accessibility_roles(root_dir: Path, opf_href: str) -> None:
@@ -117,7 +120,7 @@ def repair_accessibility_roles(root_dir: Path, opf_href: str) -> None:
         return
     roles = {('nav', 'toc'): 'doc-toc', ('nav', 'page-list'): 'doc-pagelist',
              ('a', 'noteref'): 'doc-noteref', ('a', 'backlink'): 'doc-backlink',
-             ('aside', 'footnote'): 'doc-footnote'}
+             ('aside', 'footnote'): 'doc-footnote', ('div', 'footnote'): 'doc-footnote'}
     for item in package.findall(f'.//{{{conv.OPF_NS}}}manifest/{{{conv.OPF_NS}}}item'):
         if item.get('media-type') != 'application/xhtml+xml':
             continue
@@ -417,12 +420,18 @@ def repair_horizontal_spine_direction(root_dir: Path, opf_href: str) -> None:
     import re
     from urllib.parse import unquote, urlsplit
     from lxml import etree
-    import tinycss2
 
     opf = root_dir / opf_href
     package = etree.fromstring(opf.read_bytes())
     spine = package.find(f'{{{conv.OPF_NS}}}spine')
     if spine is None or spine.get('page-progression-direction') != 'rtl':
+        return
+    try:
+        import tinycss2
+    except ModuleNotFoundError as exc:
+        if exc.name != 'tinycss2':
+            raise
+        warnings.warn('未安裝 tinycss2，保留原有 RTL 閱讀方向。')
         return
     manifest = {e.get('id'): e for e in package.findall(f'{{{conv.OPF_NS}}}manifest/{{{conv.OPF_NS}}}item')}
     horizontal = {'horizontal-tb', 'lr-tb', 'rl-tb'}
@@ -577,20 +586,23 @@ def _default_repair_output_path(input_path: Path) -> Path:
 
 
 def repair_epub(input_path: Path, output_path: Optional[Path] = None, convert_chinese: Optional[str] = None) -> Path:
-    """Repair an EPUB file or EPUB folder and write a new EPUB archive."""
+    """Repair an EPUB3 file or EPUB3 folder and write a new EPUB archive."""
     input_path = input_path.resolve()
     if output_path is None:
         output_path = _default_repair_output_path(input_path)
     output_path = output_path.resolve()
 
     with EpubBookAdapter.open(input_path) as book:
-        conv.sanitize_package_filenames(book.root_dir)
-        book._load()
+        if book.epub_version() != "3.0":
+            raise ValueError("--repair-only 僅支援 EPUB3。EPUB2 請使用一般轉換模式，移除 --repair-only。")
+        conv.prepare_package_paths(book)
         opf_href = book.get_opfbookpath()
+        conv.validate_source_spine(book, conv.sniff_manifest_media_types(book, list(book.manifest_iter())))
         repair_epub_contents(book.root_dir, opf_href)
         convert_chinese_in_package(book.root_dir, convert_chinese)
         mimetype_path = book.root_dir / "mimetype"
         conv.write_text_file(mimetype_path, "application/epub+zip")
+        conv.require_output_spine(book)
         conv.zip_epub(book.root_dir, output_path)
 
     return output_path

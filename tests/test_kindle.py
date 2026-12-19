@@ -1,4 +1,5 @@
 import zipfile
+from importlib.util import find_spec
 from io import BytesIO
 
 import pytest
@@ -11,6 +12,10 @@ from epub3itizer.repair import repair_epub
 
 def test_horizontal_css_preserves_values_and_rejects_positioning():
     css = '@media screen{.vrtl{writing-mode:vertical-rl;width:50%;margin:2em;content:"writing-mode:vertical-rl"}}'
+    if find_spec("tinycss2") is None:
+        with pytest.raises(ModuleNotFoundError, match="tinycss2"):
+            horizontal_css(css)
+        return
     result = horizontal_css(css)
     assert 'writing-mode:horizontal-tb' in result
     assert 'content:"writing-mode:vertical-rl"' in result
@@ -45,6 +50,12 @@ def test_opt_in_reflowable_copy_preserves_text_and_images(tmp_path):
         assert b'vertical-rl' in z.read('page.xhtml')
         assert b'pre-paginated' in z.read('content.opf')
     before = source.read_bytes()
+    if find_spec("tinycss2") is None:
+        for converter in (kindle_reflowable, kindle_vertical_compatible):
+            with pytest.raises(ModuleNotFoundError, match="tinycss2"):
+                converter(source, output)
+            assert not output.exists() and source.read_bytes() == before
+        return
     kindle_vertical_compatible(source, vertical, 'zh-Hant')
     with zipfile.ZipFile(vertical) as z:
         assert z.testzip() is None

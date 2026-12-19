@@ -38,3 +38,24 @@ def test_epub2_and_unlisted_documents_are_unchanged(tmp_path):
     opf.write_text('<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest/></package>', encoding='utf-8')
     repair_accessibility_roles(tmp_path, 'book.opf')
     assert page.read_bytes() == before
+
+
+def test_div_footnotes_preserve_structure_styles_and_existing_roles(tmp_path):
+    (tmp_path / 'book.opf').write_text('<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id="notes" href="notes.xhtml" media-type="application/xhtml+xml"/></manifest></package>', encoding='utf-8')
+    page = tmp_path / 'notes.xhtml'
+    page.write_text('''<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+    <div id="notes" class="footnotes" epub:type="footnotes"><ol><li>
+    <div id="n" class="footnote" style="margin:0" epub:type="footnote"><p>已核實註腳<a href="#ref">↺</a></p></div>
+    </li></ol></div><div id="chosen" epub:type="footnote" role="note">保留角色</div>
+    <div id="ordinary">正文</div></body></html>''', encoding='utf-8')
+    before = etree.fromstring(page.read_bytes())
+    repair_accessibility_roles(tmp_path, 'book.opf')
+    root = etree.fromstring(page.read_bytes())
+    assert root.xpath('//*[@id="n"]/@role') == ['doc-footnote']
+    assert root.xpath('//*[@id="chosen"]/@role') == ['note']
+    assert not root.xpath('//*[@id="notes" or @id="ordinary"]/@role')
+    root.xpath('//*[@id="n"]')[0].attrib.pop('role')
+    assert etree.tostring(root) == etree.tostring(before)
+    once = page.read_bytes()
+    repair_accessibility_roles(tmp_path, 'book.opf')
+    assert page.read_bytes() == once

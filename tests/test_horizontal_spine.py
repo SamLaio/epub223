@@ -1,4 +1,6 @@
 from pathlib import Path
+import sys
+from importlib.util import find_spec
 import zipfile
 
 from lxml import etree
@@ -6,6 +8,9 @@ import pytest
 
 from epub3itizer.repair import repair_epub, repair_horizontal_spine_direction
 from epub3itizer.conversion import convert_epub2_to_epub3
+
+
+HORIZONTAL_DIRECTION = None if find_spec("tinycss2") else "rtl"
 
 
 def package(root: Path, css: str, body: str = '<p>正文內容</p>', direction: str = 'rtl') -> None:
@@ -40,7 +45,7 @@ def test_horizontal_removes_only_direction(tmp_path, css):
     package(tmp_path, css)
     originals = {name: (tmp_path / name).read_bytes() for name in ('chapter.xhtml', 'style.css')}
     repair_horizontal_spine_direction(tmp_path, 'content.opf')
-    assert direction(tmp_path) is None
+    assert direction(tmp_path) == HORIZONTAL_DIRECTION
     for name, original in originals.items():
         assert (tmp_path / name).read_bytes() == original
     first = (tmp_path / 'content.opf').read_bytes()
@@ -71,10 +76,18 @@ def test_import_and_inline_modes(tmp_path):
     package(tmp_path, '@import "layout.css";')
     (tmp_path / 'layout.css').write_text('body {writing-mode: horizontal-tb}', encoding='utf-8')
     repair_horizontal_spine_direction(tmp_path, 'content.opf')
-    assert direction(tmp_path) is None
+    assert direction(tmp_path) == HORIZONTAL_DIRECTION
     package(tmp_path, '', '<p style="writing-mode: vertical-rl">正文</p>')
     repair_horizontal_spine_direction(tmp_path, 'content.opf')
     assert direction(tmp_path) == 'rtl'
+
+
+@pytest.mark.parametrize('original', ['rtl', 'ltr'])
+def test_missing_tinycss2_preserves_direction(tmp_path, monkeypatch, original):
+    package(tmp_path, 'body {writing-mode: horizontal-tb}', direction=original)
+    monkeypatch.setitem(sys.modules, 'tinycss2', None)
+    repair_horizontal_spine_direction(tmp_path, 'content.opf')
+    assert direction(tmp_path) == original
 
 
 def test_ltr_is_unchanged(tmp_path):
@@ -108,6 +121,6 @@ def test_shared_pipeline_removes_horizontal_rtl(tmp_path, version, repair):
     with zipfile.ZipFile(output) as z:
         assert z.testzip() is None
         spine = etree.fromstring(z.read('content.opf')).find('{http://www.idpf.org/2007/opf}spine')
-        assert spine.get('page-progression-direction') is None
+        assert spine.get('page-progression-direction') == HORIZONTAL_DIRECTION
         assert [e.get('idref') for e in spine] == ['chapter']
         assert '正文內容' in z.read('chapter.xhtml').decode('utf-8')

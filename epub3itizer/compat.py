@@ -103,6 +103,20 @@ def _normalize_bookpath(href: str) -> str:
     return parts + frag
 
 
+def update_cipher_references(path: Path, mapping: Dict[str, str]) -> None:
+    """CipherReference URIs are relative to the archive root, even inside META-INF."""
+    tree = etree.parse(str(path), XML_PARSER)
+    changed = False
+    for ref in tree.iter("{http://www.w3.org/2001/04/xmlenc#}CipherReference"):
+        uri = ref.get("URI", "")
+        old = posixpath.normpath(unquote(uri))
+        if old in mapping and mapping[old] != old:
+            ref.set("URI", quote(mapping[old], safe="/-._~"))
+            changed = True
+    if changed:
+        tree.write(str(path), encoding="utf-8", xml_declaration=True)
+
+
 def _extract_epub_archive(zf: zipfile.ZipFile, root: Path) -> None:
     """在解壓前改名，避免 Windows extractall 的清理造成章節互相覆蓋。"""
     files = [item for item in zf.infolist() if not item.is_dir()]
@@ -129,6 +143,10 @@ def _extract_epub_archive(zf: zipfile.ZipFile, root: Path) -> None:
     mapping: Dict[str, str] = {}
     used: set[str] = set()
     reserved = {canonical[name].casefold() for name in names}
+    directories = {"": ""}
+    reserved_dirs = {parent.as_posix().casefold() for name in canonical.values()
+                     for parent in Path(name).parents}
+    used_dirs = set()
     for index, item in enumerate(files):
         original = item.filename
         name = canonical[original]
@@ -139,14 +157,31 @@ def _extract_epub_archive(zf: zipfile.ZipFile, root: Path) -> None:
         if any(invalid.search(part) or device.match(part) or part.endswith((".", " ")) for part in parts[:-1]):
             raise ValueError("EPUB ZIP 含不安全目錄名稱：" + name)
         filename = parts[-1]
-        target = name
+        # Keep ZIP directory casing deterministic on both NTFS and Linux.
+        original_dir = ""
+        parent = ""
+        for part in parts[:-1]:
+            original_dir = posixpath.join(original_dir, part)
+            if original_dir not in directories:
+                candidate = posixpath.join(parent, part)
+                if candidate.casefold() in used_dirs:
+                    number = index
+                    while True:
+                        candidate = posixpath.join(parent, f"epub3itizer_dir_{number}")
+                        if candidate.casefold() not in reserved_dirs | reserved | used_dirs:
+                            break
+                        number += 1
+                directories[original_dir] = candidate
+                used_dirs.add(candidate.casefold())
+            parent = directories[original_dir]
+        target = posixpath.join(parent, filename)
         if invalid.search(filename) or device.match(filename) or filename.endswith((".", " ")) or name.casefold() in used:
             suffix = Path(filename).suffix
             if invalid.search(suffix):
                 raise ValueError("EPUB ZIP 含無法安全辨識的副檔名：" + name)
             number = index
             while True:
-                target = posixpath.join(posixpath.dirname(name), f"epub3itizer_resource_{number}{suffix}")
+                target = posixpath.join(parent, f"epub3itizer_resource_{number}{suffix}")
                 if target.casefold() not in reserved | used:
                     break
                 number += 1
@@ -165,7 +200,10 @@ def _extract_epub_archive(zf: zipfile.ZipFile, root: Path) -> None:
     for item in files:
         original = item.filename
         path = root / mapping.get(original, original)
-        if path.suffix.lower() not in {".css", ".html", ".htm", ".ncx", ".opf", ".xhtml", ".xml"}:
+        if original == "META-INF/encryption.xml":
+            update_cipher_references(path, mapping)
+            continue
+        if path.suffix.lower() not in {".css", ".html", ".htm", ".ncx", ".opf", ".xhtml", ".xml", ".svg", ".smil"}:
             continue
         try:
             text = _read_text_file(path)
@@ -359,10 +397,15 @@ class EpubBookAdapter:
 
     def resolve_bookpath(self, bookhref: str) -> Path:
         base, _frag = _split_href(bookhref)
-        normalized = _normalize_bookpath(base)
-        if normalized == "":
-            return self.root_dir
-        return (self.root_dir / Path(normalized)).resolve()
+        # Split URI syntax before decoding. A ZIP entry is a filesystem name.
+        decoded = unquote(base, errors="strict")
+        if "\\" in decoded or Path(decoded).anchor or ":" in decoded:
+            raise ValueError(f"Unsafe EPUB path: {bookhref!r}")
+        root = self.root_dir.resolve()
+        path = (root / decoded).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"Unsafe EPUB path: {bookhref!r}")
+        return path
 
     def launcher_version(self) -> int:
         return 99999999

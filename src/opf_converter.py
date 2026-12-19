@@ -5,6 +5,8 @@
 from __future__ import unicode_literals, division, absolute_import, print_function
 
 import sys, os, re
+import posixpath
+from pathlib import Path
 from datetime import datetime, timezone
 
 try:
@@ -69,7 +71,8 @@ def encode_local_href(href):
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", base):
         return href
     frag = "#" + frag if frag else ""
-    return quote(unquote(base).replace("\\", "/").replace(" ", "_"), safe="/%:@!$&'()*+,;=-._~") + frag
+    directory, slash, filename = unquote(base).replace("\\", "/").rpartition("/")
+    return quote(directory + slash + filename.replace(" ", "_"), safe="/:@!$&'()*+,;=-._~") + frag
 
 
 def is_uuid_value(value):
@@ -92,10 +95,40 @@ _PACKAGE_PREFIXES = {
 }
 
 
-# note all href returned by the guide are opf relative hrefs not book hrefs
+class PackagePaths:
+    """Exact, case-sensitive ZIP names relative to an unpacked package root."""
+
+    def __init__(self, root, opf_path):
+        self.root = Path(root).resolve(strict=True)
+        self.directory = posixpath.dirname(Path(opf_path).as_posix())
+        self.names = {p.relative_to(self.root).as_posix() for p in self.root.rglob("*")}
+        self.resolve(quote(Path(opf_path).as_posix()), "")
+
+    def resolve(self, href, directory=None):
+        if directory is None:
+            directory = self.directory
+        base, sep, anchor = href.partition("#")
+        decoded = unquote(base, errors="strict")
+        name = posixpath.normpath(posixpath.join(directory, decoded))
+        if (decoded.startswith("/") or ":" in decoded or "\\" in decoded
+                or name == ".." or name.startswith("../")):
+            raise ValueError(f"Unsafe EPUB path: {href!r}")
+        # Only strip one literal OPF prefix if the normal target is absent.
+        if (name not in self.names and directory and decoded.startswith(directory + "/")
+                and ".." not in decoded.split("/") and decoded in self.names):
+            name = decoded
+            href = quote(posixpath.relpath(name, directory)) + sep + anchor
+        path = (self.root / name).resolve()
+        if not path.is_relative_to(self.root):
+            raise ValueError(f"Unsafe EPUB path: {href!r}")
+        return href, path if name in self.names and path.is_file() else None
+
+
+# Guide hrefs are relative to the OPF.
 class Opf_Converter(object):
 
-    def __init__(self, opf2data, spine_properties, manifest_properties, mo_properties, man_ids, media_type_overrides=None):
+    def __init__(self, opf2data, spine_properties, manifest_properties, mo_properties, man_ids, media_type_overrides=None, *,
+                 package_root=None, opf_path="content.opf"):
         self.opf = opf2data
         self.sprops = spine_properties.copy()
         self.mprops = manifest_properties.copy()
@@ -116,9 +149,31 @@ class Opf_Converter(object):
         self.cover_id = None
         self.all_ids = []
         self.id_map = {}
-        self._used_ids = set()
+        # Caller-supplied IDs may omit entries or include generated names.
+        tags = list(self._opf_tag_iter())
+        items = [attrs for prefix, name, attrs, _ in tags
+                 if prefix.endswith("manifest") and name == "item"]
+        man_ids = list(dict.fromkeys(item["id"] for item in items if item.get("id")))
+        self.source_docs = {
+            item["id"] for item in items
+            if item.get("id", "").strip() and item.get("href", "").strip()
+            and self.media_type_overrides.get(item["id"], item.get("media-type"))
+            in {"application/xhtml+xml", "image/svg+xml", "text/html"}
+        }
+        if package_root is not None:
+            paths = PackagePaths(package_root, opf_path)
+            refs = {attrs.get("idref") for prefix, name, attrs, _ in tags
+                    if prefix.endswith("spine") and name == "itemref"}
+            for item in items:
+                mid = item.get("id")
+                if mid in self.source_docs and (not refs or mid in refs):
+                    item["href"], path = paths.resolve(item["href"])
+                    if path is None or not path.stat().st_size:
+                        raise ValueError(f"missing or empty spine document {mid!r}: {item['href']!r}")
+        # Reserve original valid IDs before assigning names to malformed ones.
+        self._used_ids = {mid for mid in man_ids if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]*", mid)}
         for mid in man_ids:
-            self.id_map[mid] = make_xml_id(mid, self._used_ids)
+            self.id_map[mid] = mid if mid in self._used_ids else make_xml_id(mid, self._used_ids)
             self.all_ids.append(self.id_map[mid])
         self.has_ncx = None
         self.has_pmap = None
@@ -127,7 +182,7 @@ class Opf_Converter(object):
         self.guide = []
         self.res = []
         self.has_html_toc = False
-        self._convertOpf()
+        self._convertOpf(tags)
 
 
     def valid_id(self, candidate):
@@ -168,16 +223,18 @@ class Opf_Converter(object):
                     tcontent = None
 
     # now convert the OPF from 2.0 to 3.0 
-    def _convertOpf(self):
+    def _convertOpf(self, tags):
         res = []
         guide_res = []
         end_package = False
         end_metadata = False
         end_manifest = False
         end_spine = False
+        seen_refs = set()
+        has_invalid_spine_ref = False
         end_guide = False
 
-        for prefix, tname, tattr, tcontent in self._opf_tag_iter():
+        for prefix, tname, tattr, tcontent in tags:
 
             # xmlheader
             if tname == "?xml":
@@ -354,8 +411,16 @@ class Opf_Converter(object):
 
             if tname == "itemref" and prefix.endswith("spine"):
                 idref = tattr.get("idref", "")
-                if idref in self.id_map:
-                    tattr["idref"] = self.id_map[idref]
+                # A dangling reference can collide with a newly normalized ID.
+                if idref not in self.source_docs:
+                    has_invalid_spine_ref = True
+                    print("Warning: skipping invalid spine idref %r" % idref, file=sys.stderr)
+                    continue
+                if idref in seen_refs:
+                    print(f"Warning: skipping duplicate spine idref {idref!r}", file=sys.stderr)
+                    continue
+                seen_refs.add(idref)
+                tattr["idref"] = self.id_map[idref]
                 linear_type = tattr.pop("linear-type", None)
                 if linear_type in {"yes", "no"} and "linear" not in tattr:
                     tattr["linear"] = linear_type
@@ -443,6 +508,8 @@ class Opf_Converter(object):
             res.append("</package>\n")
             end_package = False
 
+        if has_invalid_spine_ref and not seen_refs:
+            raise ValueError("no valid spine itemref matches the source manifest")
         self.res = res
 
         

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import warnings
 from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
@@ -61,7 +62,13 @@ def _process_directory(
             print(f"Skipping existing file: {target}")
             continue
         try:
-            result = processor(source, target, convert_chinese=convert_chinese)
+            with warnings.catch_warnings(record=True) as notices:
+                warnings.simplefilter("default", UserWarning)
+                try:
+                    result = processor(source, target, convert_chinese=convert_chinese)
+                finally:
+                    for notice in notices:
+                        print(f"Warning: {source}: {notice.message}", file=sys.stderr)
             converted.append(result)
             print(f"Output written to {result}")
         except Exception as exc:
@@ -71,7 +78,7 @@ def _process_directory(
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Convert EPUB2 books into EPUB3, or repair EPUB packages in place.")
+    parser = argparse.ArgumentParser(description="Convert EPUB2 books into EPUB3, or repair existing EPUB3 packages.")
     parser.add_argument("--version", action="version", version=f"epub223 {__version__}")
     parser.add_argument("input", help="Input .epub file or EPUB folder")
     parser.add_argument("-o", "--output", help="Output .epub file path for a single file input")
@@ -79,7 +86,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--recursive", action="store_true", help="Recursively scan subfolders for .epub files")
     parser.add_argument("--suffix", help="Suffix added before .epub in batch mode")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output files")
-    parser.add_argument("--repair-only", action="store_true", help="Only run the reusable EPUB repair pipeline")
+    parser.add_argument("--repair-only", action="store_true", help="Repair EPUB3 only. For EPUB2, omit --repair-only to convert to EPUB3")
     text_mode = parser.add_mutually_exclusive_group()
     text_mode.add_argument(
         "--convert-chinese",

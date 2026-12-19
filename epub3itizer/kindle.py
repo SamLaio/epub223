@@ -3,7 +3,6 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from lxml import etree
-import tinycss2
 
 from . import conversion as conv
 from .compat import EpubBookAdapter, XML_PARSER
@@ -15,6 +14,7 @@ SVG = "http://www.w3.org/2000/svg"
 
 
 def horizontal_css(css: str, inline: bool = False) -> str:
+    import tinycss2
     nodes = (tinycss2.parse_declaration_list(css) if inline
              else tinycss2.parse_stylesheet(css))
     for node in nodes:
@@ -71,6 +71,7 @@ def _unwrap_image(svg):
 
 
 def kindle_reflowable(input_path: Path, output_path: Path, language: str | None = None) -> Path:
+    import tinycss2  # Kindle 模式在開書前確認必要依賴。
     input_path, output_path = Path(input_path).resolve(), Path(output_path).resolve()
     if input_path == output_path or (output_path.exists() and input_path.samefile(output_path)):
         raise ValueError("Kindle 副本不可覆寫輸入檔")
@@ -134,6 +135,7 @@ def kindle_reflowable(input_path: Path, output_path: Path, language: str | None 
 
 def kindle_vertical_compatible(input_path: Path, output_path: Path, language: str | None = None) -> Path:
     """Make a Kindle test copy by removing only the EPUB spine RTL declaration."""
+    import tinycss2  # Kindle 模式在開書前確認必要依賴。
     input_path, output_path = Path(input_path).resolve(), Path(output_path).resolve()
     if input_path == output_path or (output_path.exists() and input_path.samefile(output_path)):
         raise ValueError("Kindle 副本不可覆寫輸入檔")
@@ -175,4 +177,9 @@ if __name__ == "__main__":
                         help="保留直排與固定版面，只移除 spine 的 RTL 宣告")
     args = parser.parse_args()
     converter = kindle_vertical_compatible if args.keep_vertical else kindle_reflowable
-    print(converter(args.input, args.output, args.language))
+    try:
+        print(converter(args.input, args.output, args.language))
+    except ModuleNotFoundError as exc:
+        if exc.name != "tinycss2":
+            raise
+        parser.error("Kindle 模式需要 tinycss2，請執行 python -m pip install tinycss2")

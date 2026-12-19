@@ -29,9 +29,9 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from html_namedentities import named_entities  # noqa: E402
-from opf_converter import Opf_Converter  # noqa: E402
+from opf_converter import Opf_Converter, PackagePaths  # noqa: E402
 from .chinese import convert_chinese_in_package  # noqa: E402
-from .compat import EpubBookAdapter  # noqa: E402
+from .compat import EpubBookAdapter, update_cipher_references  # noqa: E402
 
 XHTML_NS = "http://www.w3.org/1999/xhtml"
 OPF_NS = "http://www.idpf.org/2007/opf"
@@ -331,42 +331,104 @@ def encode_local_href(value: str) -> str:
     parts = urlsplit(base)
     if parts.scheme or parts.netloc or base.startswith("data:"):
         return value
-    return quote(unquote(base).replace(" ", "_"), safe="/%:@!$&'()*+,;=-._~") + frag
+    return quote(unquote(base), safe="/:@!$&'()*+,;=-._~") + frag
+
+
+def prepare_package_paths(book: EpubBookAdapter) -> None:
+    # Check against original names before a rename could mask a missing chapter.
+    opf = book.get_opfbookpath()
+    paths = PackagePaths(book.root_dir, unquote(opf))
+    package = etree.fromstring(convert_named_entities(book.readotherfile(opf)).encode(), XML_PARSER)
+    refs = {node.get("idref") for node in package.findall("{*}spine/{*}itemref")}
+    changed = False
+    for node in package.findall("{*}manifest/{*}item") + package.findall("{*}guide/{*}reference"):
+        href = node.get("href", "")
+        required = (node.get("media-type") in {"application/xhtml+xml", "image/svg+xml", "text/html"}
+                    and (not refs or node.get("id") in refs))
+        if not href or (not required and is_external_href(href)):
+            continue
+        fixed, path = paths.resolve(href)
+        if required and path is None:
+            raise ValueError(f"no valid spine document for idref {node.get('id')!r}: missing or empty {href!r}")
+        if fixed != href:
+            node.set("href", fixed)
+            changed = True
+    if changed:
+        book.writeotherfile(opf, etree.tostring(package, encoding="unicode"))
+    sanitize_package_filenames(book.root_dir)
+    book._load()
 
 
 def sanitize_package_filenames(root_dir: Path) -> None:
-    mapping: Dict[str, str] = {}
-    for path in sorted(root_dir.rglob("*")):
-        if not path.is_file() or " " not in path.name:
+    entries = sorted(p.relative_to(root_dir).as_posix() for p in root_dir.rglob("*"))
+    reserved = {name.casefold() for name in entries}
+    mapping = {}
+    # Rename children before parents, then compose the final document paths.
+    renamed = {}
+    for name in reversed(entries):
+        path = root_dir / name
+        if path.is_file():
+            mapping[name] = name
+        if " " not in path.name:
             continue
-        new_name = path.name.replace(" ", "_")
-        target = path.with_name(new_name)
-        counter = 1
-        while target.exists():
-            target = path.with_name("%s_%d%s" % (target.stem, counter, target.suffix))
+        clean = path.name.replace(" ", "_")
+        stem, suffix = posixpath.splitext(clean)
+        target = clean
+        counter = 0
+        while posixpath.join(posixpath.dirname(name), target).casefold() in reserved:
             counter += 1
-        old_rel = path.relative_to(root_dir).as_posix()
-        path.rename(target)
-        mapping[old_rel] = target.relative_to(root_dir).as_posix()
-    if not mapping:
+            target = f"{stem}_{counter}{suffix}"
+        reserved.add(posixpath.join(posixpath.dirname(name), target).casefold())
+        path.rename(path.with_name(target))
+        renamed[name] = target
+    if not renamed:
         return
-    text_suffixes = {".css", ".html", ".htm", ".ncx", ".opf", ".xhtml", ".xml"}
-    replacements: List[Tuple[str, str]] = []
-    for old, new in mapping.items():
-        replacements.append((old, new))
-        replacements.append((quote(old, safe="/%:@!$&'()*+,;=-._~"), new))
-        replacements.append((posixpath.basename(old), posixpath.basename(new)))
-        replacements.append((quote(posixpath.basename(old), safe="/%:@!$&'()*+,;=-._~"), posixpath.basename(new)))
-    for path in root_dir.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in text_suffixes:
+    for name in entries:
+        parent, leaf = posixpath.split(name)
+        renamed[name] = posixpath.join(renamed.get(parent, ""), renamed.get(name, leaf))
+        if name in mapping:
+            mapping[name] = renamed[name]
+    text_suffixes = {".css", ".html", ".htm", ".ncx", ".opf", ".xhtml", ".xml", ".svg", ".smil"}
+    reference = re.compile(
+        r"""(?P<prefix>\b(?:href|src|poster|data|full-path|textref|URI)\s*=\s*|url\(\s*|@import\s+)"""
+        r"""(?P<quote>["'])(?P<value>.*?)(?P=quote)|url\(\s*(?P<bare>[^)"']+)\)""",
+        re.I,
+    )
+    for original, final in mapping.items():
+        path = root_dir / final
+        if original == "META-INF/encryption.xml":
+            update_cipher_references(path, mapping)
+            continue
+        if path.suffix.lower() not in text_suffixes:
             continue
         try:
             data = read_text_file(path)
         except UnicodeDecodeError:
             continue
-        updated = data
-        for old, new in replacements:
-            updated = updated.replace(old, new)
+        directory = posixpath.dirname(original) or "."
+
+        def rewrite(match: re.Match) -> str:
+            value = match["value"] if match["bare"] is None else match["bare"].strip()
+            boundary = re.search(r"[?#]", value)
+            end = boundary.start() if boundary else len(value)
+            base, fragment = html.unescape(value[:end]), value[end:]
+            if not base or is_external_href(base):
+                return match[0]
+            full_path = (match["prefix"] or "").lower().startswith("full-path")
+            start = "." if full_path else directory
+            old = posixpath.normpath(posixpath.join(start, unquote(base)))
+            if old not in mapping or mapping[old] == old:
+                return match[0]
+            if full_path:
+                new = html.escape(mapping[old])
+            else:
+                dest = posixpath.dirname(final) or "."
+                new = quote(posixpath.relpath(mapping[old], dest), safe="/-._~") + fragment
+            if match["bare"] is not None:
+                return f"url({new})"
+            return match["prefix"] + match["quote"] + new + match["quote"]
+
+        updated = reference.sub(rewrite, data)
         if updated != data:
             write_text_file(path, updated)
 
@@ -1445,29 +1507,70 @@ def remove_known_source_ad_paragraphs(root: etree._Element) -> None:
         credit, ending = nodes[-1], nodes[-2]
         if all(isinstance(n.tag, str) and etree.QName(n).localname == 'p' and not (set(n.attrib) - {'class'}) and not len(n) for n in (credit, ending)) and (ending.text or '').strip() == 'END' and (credit.text or '').strip() in {'兔子家族製作', '兔子家族制作'} and not (credit.tail or '').strip() and not (ending.tail or '').strip():
             body.remove(credit)
-    # 完整框線與已知錄入組標頭同時存在才清理；正式署名及後記保留。
+    # 完整已知錄入框線／單段清單才清理；逐行核對並保留正式署名。
+    headers = {'台版轉自輕之國度', '輕之國度錄入組錄入', '輕之國度×天使動漫錄入組', '輕書架×天使動漫錄入組'}
+    border_pattern = r'[─≡—]{8,}'
+    credit_pattern = (
+        r'(?:作者|插畫|插圖|譯者|圖源|錄入|修圖|掃圖|校對|二校)：[^「」『』]+'
+        r'|(?:輕之國度|輕書架|天使動漫)：(?:https?://)?www\.(?:lightnovel\.(?:cn|fun|life)|tsdm(?:39)?\.(?:com|net|me|live))/?'
+        r'|僅供個人學習交流使用，禁作商業用途'
+        r'|下載後請在24小時[內内][刪删]除，(?:輕之國度|LK(?:與TSDM)?|天使動漫與輕書架)不負擔任何責任'
+        r'|請尊重翻譯、掃圖[、。]錄入、(?:修圖、)?校對的辛勤勞動(?:，轉載請保留(?:信息|資訊))?'
+        r'|轉載請保留完整的資訊，否則往後一律禁止'
+        r'|本文特[別别]嚴禁轉載至SF輕小說頻道(?:及|和)輕小說文庫'
+        r'|所錄入的每[一壹]本書[裡裏里]，掃圖者有很大一部分功勞！'
+        r'|www\.lightnovel\.cn'
+    )
+    def credit_lines(node):
+        pieces = []
+        def visit(el):
+            if not isinstance(el.tag, str):
+                if el.tail: pieces.append(el.tail)
+                return
+            if etree.QName(el).localname == 'br': pieces.append('\n')
+            if el.text: pieces.append(el.text)
+            for child in el: visit(child)
+            if el.tail and el is not node: pieces.append(el.tail)
+        visit(node)
+        return [re.sub(r'\s+', '', line) for line in ''.join(pieces).splitlines() if line.strip()]
+    def safe_credit_node(node):
+        if not isinstance(node.tag, str) or etree.QName(node).localname != 'p' or (node.tail or '').strip(): return False
+        if any(isinstance(e.tag, str) and (etree.QName(e).localname not in {'p','span','br','a'} or e.get('id') or e.get('name') or set(e.attrib) - {'class','style','href','target'}) for e in node.iter()): return False
+        # 僅允許明確的外部論壇連結；包內錨點與其他連結不動。
+        if any(e.get('href') and not re.fullmatch(r'https?://www\.(?:lightnovel\.(?:cn|fun|life)|tsdm(?:39)?\.(?:com|net|me|live))/?',e.get('href'),re.I) for e in node.iter() if isinstance(e.tag,str)): return False
+        return not any(isinstance(e.tag,str) and (e.get('id') or e.get('href') or etree.QName(e).localname in {'blockquote','q','pre','code'}) for e in node.iterancestors())
+    def verified_credit(lines):
+        content = [v for v in lines if not re.fullmatch(border_pattern,v)]
+        return (bool(content) and content[0] in headers and len(content)>4
+                and all(re.fullmatch(credit_pattern,v) for v in content[1:])
+                and any(v.startswith('作者：') for v in content)
+                and any('www.lightnovel.' in v for v in content)
+                and any('24小時' in v for v in content))
+    def replace_credit(block, lines):
+        kept = [v for v in lines if re.match(r'^(?:作者|插畫|插圖|譯者)：',v)]
+        first=block[0]
+        for child in list(first): first.remove(child)
+        first.text = None
+        for i,value in enumerate(kept):
+            if i==0: first.text=value
+            else: etree.SubElement(first,f'{{{XHTML_NS}}}br').tail=value
+        for node in block[1:]: node.getparent().remove(node)
     for body in root.xpath("//*[local-name()='body']"):
-        nodes = list(body)[:22]
-        text = lambda n: re.sub(r'\s+', '', ''.join(n.itertext())) if isinstance(n.tag, str) else ''
-        headers = {'台版轉自輕之國度', '輕之國度錄入組錄入', '輕之國度×天使動漫錄入組'}
+        nodes = list(body)[:26]
+        for node in nodes:
+            if safe_credit_node(node):
+                lines=credit_lines(node)
+                if verified_credit(lines): replace_credit([node],lines)
         for index, opening in enumerate(nodes[:-1]):
-            border = text(opening)
-            if not re.fullmatch(r'─{8,}|≡{8,}|—{8,}', border) or text(nodes[index + 1]) not in headers:
-                continue
-            end = next((j for j in range(index + 2, len(nodes)) if text(nodes[j]) == border or border.startswith('—') and re.fullmatch(r'—{8,}', text(nodes[j]))), None)
-            if end is None:
-                continue
-            block = nodes[index:end + 1]
-            if any(not isinstance(n.tag, str) or etree.QName(n).localname != 'p' or len(n) or n.attrib or (n.tail or '').strip() for n in block):
-                continue
-            values = [text(n) for n in block[2:-1]]
-            known = r'(?:作者|插畫|插圖|譯者|圖源|錄入|修圖|掃圖)：[^「」『』]+|(?:輕之國度|天使動漫)：(?:https?://)?www\.(?:lightnovel\.(?:cn|fun)|tsdm39\.com)|僅供個人學習交流使用，禁作商業用途|下載後請在24小時內刪除，(?:輕之國度|LK(?:與TSDM)?)不負擔任何責任|請尊重翻譯、掃圖[、。]錄入、校對的辛勤勞動(?:，轉載請保留信息)?|轉載請保留完整的資訊，否則往後一律禁止|www\.lightnovel\.cn'
-            if not all(re.fullmatch(known, value) for value in values) or not any(value.startswith('作者：') for value in values) or not any('www.lightnovel.' in value for value in values):
-                continue
-            for node in block:
-                if not re.match(r'^(?:作者|插畫|插圖|譯者)：', text(node)):
-                    body.remove(node)
-            break
+            if opening.getparent() is None: continue
+            lines=credit_lines(opening) if safe_credit_node(opening) else []
+            if len(lines)!=1 or not re.fullmatch(border_pattern,lines[0]): continue
+            end=next((j for j in range(index+2,len(nodes)) if safe_credit_node(nodes[j]) and (credit_lines(nodes[j])==lines or lines[0].startswith('—') and len(credit_lines(nodes[j]))==1 and re.fullmatch(r'—{8,}',credit_lines(nodes[j])[0]))),None)
+            if end is None: continue
+            block=nodes[index:end+1]
+            if not all(safe_credit_node(n) for n in block): continue
+            values=[v for n in block for v in credit_lines(n)]
+            if verified_credit(values): replace_credit(block,values)
     # 只清除首頁完整框線內的已核實群號宣傳，任何正文／錨點混入即保留。
     for body in root.xpath("//*[local-name()='body']"):
         nodes = list(body)[:11]
@@ -1580,7 +1683,7 @@ def remove_known_source_ad_paragraphs(root: etree._Element) -> None:
         return False
 
     ns = {"x": XHTML_NS}
-    forum_credit_page = bool(re.search(r"(?:lightnovel\.(?:cn|fun|app|life)|sosg\.net|tsdm\d*\.(?:com|net|me)|yidm\.com)", "".join(root.itertext()), re.IGNORECASE))
+    forum_credit_page = bool(re.search(r"(?:lightnovel\.(?:cn|fun|app|life)|sosg\.net|tsdm\d*\.(?:com|net|me|live)|yidm\.com)", "".join(root.itertext()), re.IGNORECASE))
     for elem in list(root.xpath(".//x:p | .//x:div | .//x:span", namespaces=ns)):
         text = "".join(elem.itertext()).strip()
         # 完整空廣告標記或已核實站台宣傳才清理；引用、錨點及未知變體保留。
@@ -1630,7 +1733,7 @@ def remove_known_source_ad_paragraphs(root: etree._Element) -> None:
         if '鳳鳴軒' in text and any(e.get('id') or e.get('href') for e in elem.iter()):
             continue  # 導覽／宣傳含錨點時保留，不能因文字指紋而造成斷鏈。
         if forum_credit_page and elem.tag == f"{{{XHTML_NS}}}p" and re.fullmatch(
-            r"(?:[^。！？\n]{0,40}(?:lightnovel\.(?:cn|fun|app|life)|sosg\.net|tsdm\d*\.(?:com|net|me))[^。！？\n]{0,100}"
+            r"(?:[^。！？\n]{0,40}(?:lightnovel\.(?:cn|fun|app|life)|sosg\.net|tsdm\d*\.(?:com|net|me|live))[^。！？\n]{0,100}"
             r"|僅供(?:個人學習交流使用|試看學習交流)，禁作商業用途(?:，下載後請在24小時內刪除)?"
             r"|(?:僅供個人學習交流使用，禁作商業用途)?下載後請在24小時[內内][刪删]除，(?:LK(?:與TSDM)?|輕之國度|輕書架|天使動漫與輕書架)不負擔任何責任"
             r"(?:(?:請體諒圖源、錄入、校對的辛勤勞動不可修改文本檔，轉載請務必保留資訊)|(?:請尊重掃圖、錄入、修圖、校對的辛勤勞動，轉載請保留信息本文特[別别]嚴禁轉載至SF輕小說頻道和輕小說文庫))?"
@@ -2071,11 +2174,21 @@ def normalize_ncx_play_order(src_path: Path) -> None:
         )
 
 
+def _css_parser():
+    try:
+        import tinycss2
+    except ModuleNotFoundError as exc:
+        if exc.name != "tinycss2":
+            raise
+        from . import _css as tinycss2
+    return tinycss2
+
+
 def preserve_custom_cc_css(data: str) -> str:
     """替合法 span 補原 cc 型別選擇器的別名，不碰宣告值或外部命名空間。"""
     if not re.search(r"\bcc\b", data, re.I):
         return data
-    import tinycss2
+    tinycss2 = _css_parser()
     changed = False
 
     def selectors(tokens):
@@ -2118,7 +2231,7 @@ def preserve_immersive_translation_css(data: str) -> str:
     """只改三種已知外掛屬性的選擇器名稱，保留值與宣告。"""
     if not any(name in data for name in IMMERSIVE_TRANSLATE_ATTRIBUTES):
         return data
-    import tinycss2
+    tinycss2 = _css_parser()
     changed = False
 
     def selectors(tokens):
@@ -2224,12 +2337,26 @@ def sanitize_css(data: str) -> str:
     return data
 
 
-def sanitize_all_css_files(root_dir: Path) -> None:
-    for path in root_dir.rglob("*.css"):
+def sanitize_all_css_files(root_dir: Path, opf_href: Optional[str] = None) -> None:
+    paths = set(root_dir.rglob("*.css"))
+    if opf_href:
+        opf = root_dir / opf_href
+        package = etree.fromstring(opf.read_bytes(), XML_PARSER)
+        for item in package.findall(f'{{{OPF_NS}}}manifest/{{{OPF_NS}}}item[@media-type="text/css"]'):
+            href = urlsplit(item.get("href", ""))
+            if href.scheme or href.netloc or not href.path:
+                continue
+            path = (opf.parent / unquote(href.path)).resolve()
+            if not path.suffix and path.is_relative_to(root_dir.resolve()):
+                paths.add(path)
+    for path in paths:
         if path.is_file():
             if is_pdf_file(path):
                 continue
-            write_text_file(path, sanitize_css(read_text_file(path)))
+            original = read_text_file(path)
+            updated = sanitize_css(original)
+            if updated != original:
+                write_text_file(path, updated)
 
 
 def resource_kind(path: str) -> str:
@@ -3358,9 +3485,9 @@ def manifest_media_type_for_path(path: Path, href: str) -> str:
         except (OSError, etree.XMLSyntaxError):
             pass
         try:
-            import tinycss2
             text = path.read_text(encoding="utf-8-sig")
             if "\x00" not in text and re.match(r'\s*@charset\s+["\']utf-8["\']\s*;', text, re.I):
+                tinycss2 = _css_parser()
                 rules = tinycss2.parse_stylesheet(text, skip_comments=True, skip_whitespace=True)
                 if any(rule.type == "qualified-rule" for rule in rules) and not any(rule.type == "error" for rule in rules):
                     return "text/css"
@@ -3454,7 +3581,8 @@ def is_invalid_raster_image_resource(path: Path) -> bool:
 
 PRIVATE_OPF_PROPERTY_TOKENS = {"duokan-page-fitwindow", "duokan-page-fullscreen", "layout-blank"}
 PRIVATE_OPF_META_PROPERTIES = {"hdf"}
-KNOWN_OPF_PROPERTY_PREFIXES = {"calibre", "dcterms", "media", "rendition"}
+# EPUB 3.3 保留詞彙前綴不必逐一宣告；calibre 沿用既有相容處理。
+KNOWN_OPF_PROPERTY_PREFIXES = {"a11y", "calibre", "dcterms", "marc", "media", "onix", "rendition", "schema", "xsd"}
 OPF_META_ALLOWED_ATTRS = {"content", "dir", "id", "name", "property", "refines", "scheme", "xml:lang"}
 
 
@@ -3799,7 +3927,8 @@ def cleanup_opf_manifest(root_dir: Path, opf_href: str) -> None:
         posixpath.basename(item.get("href", "")) == "nav.xhtml"
         for item in manifest_items()
     )
-    used_ids: set[str] = set()
+    used_ids = {item.get("id") for item in manifest_items() if XML_ID_RE.match(item.get("id", ""))}
+    seen_ids: set[str] = set()
     for item in manifest_items():
         item_id = item.get("id", "")
         href = item.get("href", "")
@@ -3809,10 +3938,11 @@ def cleanup_opf_manifest(root_dir: Path, opf_href: str) -> None:
                 id_renames[item_id] = new_id
             item.set("id", new_id)
             changed = True
-        elif item_id in used_ids:
+        elif item_id in seen_ids:
             item.set("id", make_xml_id(item_id, used_ids))
             changed = True
         else:
+            seen_ids.add(item_id)
             used_ids.add(item_id)
 
     declared_package_hrefs = {
@@ -3892,12 +4022,6 @@ def cleanup_opf_manifest(root_dir: Path, opf_href: str) -> None:
                 removed_ids.add(item_id)
             changed = True
             continue
-        decoded_href = unquote(href)
-        if opf_dir != "." and posixpath.normpath(decoded_href).startswith(opf_dir + "/"):
-            fixed_href = posixpath.relpath(posixpath.normpath(decoded_href), start=opf_dir)
-            href = quote(fixed_href, safe="/%:@!$&'()*+,;=-._~")
-            item.set("href", href)
-            changed = True
         normalized_href = posixpath.normpath(posixpath.join(opf_dir, unquote(href))).lower()
         previous_item = seen_hrefs.get(normalized_href)
         if previous_item is not None:
@@ -3935,6 +4059,8 @@ def cleanup_opf_manifest(root_dir: Path, opf_href: str) -> None:
                     changed = True
                     continue
             media_type = manifest_media_type_for_path(target, href)
+            if not target.suffix and media_type == "application/octet-stream" and item.get("media-type"):
+                media_type = item.get("media-type")
             if media_type == "application/xhtml+xml" and target.stat().st_size == 0:
                 manifest.remove(item)
                 if item_id:
@@ -4018,11 +4144,12 @@ def cleanup_opf_manifest(root_dir: Path, opf_href: str) -> None:
         root.insert(root.index(manifest) + 1, spine)
         changed = True
     if not spine_itemrefs():
-        for item in manifest_items():
-            href = item.get("href", "")
-            if item.get("media-type") != "application/xhtml+xml":
-                continue
-            if "nav" in item.get("properties", "").split():
+        documents = [item for item in manifest_items() if "nav" not in item.get("properties", "").split()]
+        fallback_type = ("application/xhtml+xml" if any(
+            item.get("media-type") == "application/xhtml+xml" for item in documents
+        ) else "image/svg+xml")
+        for item in documents:
+            if item.get("media-type") != fallback_type:
                 continue
             itemref = etree.SubElement(spine, f"{{{OPF_NS}}}itemref")
             itemref.set("idref", item.get("id", ""))
@@ -4109,6 +4236,8 @@ def cleanup_opf_manifest(root_dir: Path, opf_href: str) -> None:
                     itemref.attrib.pop("properties", None)
                 changed = True
             if idref in removed_ids or idref not in manifest_ids or idref in seen_idrefs:
+                reason = "duplicate" if idref in seen_idrefs else "invalid"
+                print(f"Warning: skipping {reason} spine idref={idref!r}", file=sys.stderr)
                 spine.remove(itemref)
                 changed = True
                 continue
@@ -4117,7 +4246,8 @@ def cleanup_opf_manifest(root_dir: Path, opf_href: str) -> None:
             manifest_item = manifest_matches[0] if manifest_matches else None
             if manifest_item is not None:
                 href = manifest_item.get("href", "")
-                if has_xhtml_spine_item and manifest_item.get("media-type") != "application/xhtml+xml":
+                if has_xhtml_spine_item and manifest_item.get("media-type") not in {"application/xhtml+xml", "image/svg+xml"}:
+                    print(f"Warning: skipping non-document spine idref={idref!r}", file=sys.stderr)
                     spine.remove(itemref)
                     changed = True
                     continue
@@ -4677,12 +4807,11 @@ def final_spine_hrefs_for_nav(spine_hrefs: Iterable[str]) -> List[str]:
     ]
 
 
-def remove_nav_spine_itemref(opf_text: str) -> str:
+def remove_nav_spine_itemref(opf_text: str, nav_id: str) -> str:
     return re.sub(
-        r"\n?\s*<itemref[^>]*idref=\"[^\"]*nav[^\"]*\"[^>]*/>\s*",
+        rf'\n?\s*<itemref\b[^>]*\bidref="{re.escape(nav_id)}"[^>]*/>\s*',
         "\n",
         opf_text,
-        flags=re.IGNORECASE,
     )
 
 
@@ -4722,6 +4851,53 @@ def sniff_manifest_media_types(book: EpubBookAdapter, manifest_items: List[Tuple
     return overrides
 
 
+def validate_source_spine(book: EpubBookAdapter, overrides: Dict[str, str]) -> List[str]:
+    """Validate before adding manifest items, renaming IDs or generating nav."""
+    valid = {}
+    missing = {}
+    root = book.root_dir.resolve()
+    for mid, href, mime in book.manifest_iter():
+        if not mid.strip() or not href.strip():
+            continue
+        if overrides.get(mid, mime) not in {"application/xhtml+xml", "image/svg+xml", "text/html"}:
+            continue
+        path = book.resolve_bookpath(book.id_to_bookpath(mid))
+        if path.is_relative_to(root) and path.is_file() and path.stat().st_size:
+            valid[mid] = href
+        else:
+            missing[mid] = href
+
+    opf_href = book.get_opfbookpath()
+    package = etree.fromstring(convert_named_entities(book.readotherfile(opf_href)).encode("utf-8"), XML_PARSER)
+    refs = package.findall("{*}spine/{*}itemref")
+    # A declared but missing chapter means data loss, even if another ref works.
+    for mid in ([ref.get("idref") for ref in refs] if refs else missing):
+        if mid in missing:
+            raise ValueError(f"no valid spine document for idref {mid!r}: missing or empty {missing[mid]!r}")
+    kept = {}
+    for ref in refs:
+        mid = ref.get("idref", "")
+        if mid in valid and mid not in kept:
+            kept[mid] = valid[mid]
+            continue
+        reason = "duplicate" if mid in kept else "invalid"
+        print(f"Warning: skipping {reason} spine idref {mid!r}", file=sys.stderr)
+        ref.getparent().remove(ref)
+    if not valid or (refs and not kept):
+        raise ValueError("no valid spine itemref matches a source document")
+    if len(kept) != len(refs):
+        book.writeotherfile(opf_href, etree.tostring(package, encoding="unicode"))
+        book._load()
+    return list(kept.values())
+
+
+def require_output_spine(book: EpubBookAdapter) -> None:
+    book._load()
+    if not any(href and book.resolve_bookpath(book.id_to_bookpath(mid)).is_file()
+               for mid, _, href in book.spine_iter()):
+        raise ValueError("no valid spine document remains after cleanup")
+
+
 def zip_epub(temp_dir: Path, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output_path, "w") as zf:
@@ -4746,8 +4922,7 @@ def convert_epub2_to_epub3(input_path: Path, output_path: Optional[Path] = None,
     output_path = output_path.resolve()
 
     with EpubBookAdapter.open(input_path) as book:
-        sanitize_package_filenames(book.root_dir)
-        book._load()
+        prepare_package_paths(book)
         opf_href = book.get_opfbookpath()
         opf_path = book.resolve_bookpath(opf_href)
         opf_dir = book.get_startingdir(opf_href)
@@ -4755,7 +4930,7 @@ def convert_epub2_to_epub3(input_path: Path, output_path: Optional[Path] = None,
         opf_text = book.readotherfile(opf_href)
         manifest_items = list(book.manifest_iter())
         media_type_overrides = sniff_manifest_media_types(book, manifest_items)
-        spine_hrefs = [href for _, _, href in book.spine_iter() if href]
+        spine_hrefs = validate_source_spine(book, media_type_overrides)
 
         spine_properties: Dict[str, str] = {}
         manifest_properties: Dict[str, str] = {}
@@ -4816,7 +4991,7 @@ def convert_epub2_to_epub3(input_path: Path, output_path: Optional[Path] = None,
         opf3 = opfconv.get_opf3()
         # In the standalone tool, keep nav.xhtml out of the spine so epubCheck
         # does not treat it as non-linear reachable content.
-        opf3 = remove_nav_spine_itemref(opf3)
+        opf3 = remove_nav_spine_itemref(opf3, opfconv.nid)
         guide = filter_guide_to_spine(opfconv.get_guide(), final_spine_hrefs)
 
         opf3_path = opf_path
@@ -4839,6 +5014,7 @@ def convert_epub2_to_epub3(input_path: Path, output_path: Optional[Path] = None,
         write_text_file(mimetype_path, "application/epub+zip")
 
         print("..creating: epub3")
+        require_output_spine(book)
         zip_epub(book.root_dir, output_path)
 
     return output_path
